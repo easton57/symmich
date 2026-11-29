@@ -209,6 +209,8 @@ struct ScanStatus {
     last_run: Option<String>,
     uploaded: usize,
     total: usize,
+    /// Files the last scan couldn't upload; the reasons are in `sync_diff`.
+    failed: usize,
     error: Option<String>,
 }
 
@@ -216,6 +218,7 @@ struct ScanStatus {
 struct ScanResult {
     uploaded: usize,
     total: usize,
+    failed: usize,
 }
 
 #[derive(Serialize, Clone)]
@@ -233,6 +236,15 @@ struct SyncDiff {
     remote_only: Vec<String>,
     synced: Vec<String>,
     conflicts: Vec<Conflict>,
+    /// Every local file that isn't in the album yet, with a plain-language
+    /// reason why.
+    not_synced: Vec<NotSynced>,
+}
+
+#[derive(Serialize, Clone)]
+struct NotSynced {
+    file: String,
+    reason: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -303,6 +315,8 @@ struct Session {
     last_scan_count: usize,
     last_scan_total: usize,
     last_scan_error: Option<String>,
+    /// Why each file failed in the last scan, by full path.
+    upload_failures: HashMap<String, String>,
 }
 
 impl Default for Session {
@@ -324,6 +338,7 @@ impl Default for Session {
             last_scan_count: 0,
             last_scan_total: 0,
             last_scan_error: None,
+            upload_failures: HashMap::new(),
         }
     }
 }
@@ -353,6 +368,7 @@ impl Session {
             last_scan_count: 0,
             last_scan_total: 0,
             last_scan_error: None,
+            upload_failures: HashMap::new(),
         }
     }
 }
@@ -471,6 +487,7 @@ fn get_scan_status(state: State<'_, Mutex<Session>>) -> Result<ScanStatus, Strin
         last_run: session.last_scan.clone(),
         uploaded: session.last_scan_count,
         total: session.last_scan_total,
+        failed: session.upload_failures.len(),
         error: session.last_scan_error.clone(),
     })
 }
@@ -1067,14 +1084,14 @@ async fn upload_image(app: &AppHandle, album_id: &str, image_path: &str) -> Resu
         .unwrap_or("image")
         .to_string();
 
-    let response = upload_asset(app, image_path).await?;
+    let response = upload_asset(app, image_path).await.map_err(|e| explain_send_error(&e))?;
     let status = response.status();
-    let body = response.bytes().await.map_err(|e| e.to_string())?;
+    let body = response.bytes().await.map_err(|e| explain_send_error(&e.to_string()))?;
     let parsed: serde_json::Value =
         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
 
     if !status.is_success() {
-        return Err(format!("Upload failed with status {}: {}", status, parsed));
+        return Err(explain_upload_status(status, &parsed));
     }
 
     let asset_id = parsed
@@ -1094,12 +1111,107 @@ async fn upload_image(app: &AppHandle, album_id: &str, image_path: &str) -> Resu
 
     if !add_status.is_success() {
         return Err(format!(
-            "Adding to album failed with status {}: {}",
-            add_status, add_parsed
+            "Uploaded, but Immich wouldn't add it to the album ({}): {}",
+            add_status,
+            server_message(&add_parsed)
         ));
     }
 
     Ok(())
+}
+
+/// The `message` Immich puts in error responses, or the whole body.
+fn server_message(parsed: &serde_json::Value) -> String {
+    match parsed.get("message") {
+        Some(serde_json::Value::String(m)) => m.clone(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|i| i.as_str())
+            .collect::<Vec<_>>()
+            .join("; "),
+        _ if parsed.is_null() => "no details".to_string(),
+        _ => parsed.to_string(),
+    }
+}
+
+fn explain_upload_status(status: reqwest::StatusCode, parsed: &serde_json::Value) -> String {
+    let detail = server_message(parsed);
+    let lower = detail.to_lowercase();
+    let why = match status.as_u16() {
+        _ if lower.contains("unsupported") || lower.contains("file type") => {
+            "Immich doesn't accept this kind of file".to_string()
+        }
+        413 => "The file is too big for the server (or the proxy in front of it)".to_string(),
+        401 | 403 => "The server refused the upload (check the account's permissions or storage quota)".to_string(),
+        507 => "The server is out of storage space".to_string(),
+        500..=599 => "The server had an error while saving it".to_string(),
+        _ => "The server rejected it".to_string(),
+    };
+    format!("{} ({} {})", why, status.as_u16(), detail)
+}
+
+fn explain_send_error(err: &str) -> String {
+    let lower = err.to_lowercase();
+    if lower.contains("no such file") || (lower.contains("not found") && lower.contains("os error")) {
+        format!("The file was moved or deleted during the scan ({})", err)
+    } else if lower.contains("permission denied") || lower.contains("access is denied") {
+        format!("Symmich isn't allowed to read this file ({})", err)
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        format!("The upload timed out; it will be retried next scan ({})", err)
+    } else if lower.contains("connect") || lower.contains("dns") || lower.contains("error sending request") {
+        format!("Couldn't reach the server; it will be retried next scan ({})", err)
+    } else {
+        err.to_string()
+    }
+}
+
+/// Asks Immich what it would do with each file (by checksum) without
+/// uploading it, to explain why a file still isn't in the album.
+/// Returns full path -> reason for the files Immich has an answer about.
+async fn explain_with_server(app: &AppHandle, files: &[(String, String)]) -> HashMap<String, String> {
+    let mut reasons = HashMap::new();
+    for chunk in files.chunks(500) {
+        let assets: Vec<serde_json::Value> = chunk
+            .iter()
+            .map(|(path, checksum)| serde_json::json!({ "id": path, "checksum": checksum }))
+            .collect();
+        let Ok((status, parsed)) = api_json_request(
+            app,
+            reqwest::Method::POST,
+            "/api/assets/bulk-upload-check",
+            Some(serde_json::json!({ "assets": assets })),
+        )
+        .await
+        else {
+            continue;
+        };
+        if !status.is_success() {
+            continue;
+        }
+        let Some(results) = parsed.get("results").and_then(|r| r.as_array()) else {
+            continue;
+        };
+        for result in results {
+            let Some(path) = result.get("id").and_then(|i| i.as_str()) else {
+                continue;
+            };
+            let action = result.get("action").and_then(|a| a.as_str()).unwrap_or("");
+            let reason = result.get("reason").and_then(|r| r.as_str()).unwrap_or("");
+            let trashed = result.get("isTrashed").and_then(|t| t.as_bool()).unwrap_or(false);
+            let text = match (action, reason) {
+                ("reject", "duplicate") if trashed => {
+                    "Immich already has this photo, but it's in Immich's trash. Restore it from the trash in Immich and it will show up in the album."
+                }
+                ("reject", "duplicate") => {
+                    "Immich already has this photo, but it doesn't show in this album. It's probably archived, hidden, or in the locked folder in Immich."
+                }
+                ("reject", "unsupported-format") => "Immich doesn't support this kind of file, so it can't be uploaded.",
+                _ => continue,
+            };
+            reasons.insert(path.to_string(), text.to_string());
+        }
+    }
+    reasons
 }
 
 // ---------- Pull / two-way sync ----------
@@ -1289,6 +1401,7 @@ async fn sync_diff(app: AppHandle) -> Result<SyncDiff, String> {
     }
 
     let local_files = scan_all_images(&local_folder, depth)?;
+    let mut local_only_checksums: Vec<(String, String)> = Vec::new();
     let mut synced = Vec::new();
     let mut local_only = Vec::new();
     let mut conflicts = Vec::new();
@@ -1320,7 +1433,33 @@ async fn sync_diff(app: AppHandle) -> Result<SyncDiff, String> {
             }
         }
 
+        local_only_checksums.push((file.clone(), local_checksum));
         local_only.push(rel_path);
+    }
+
+    let failures = {
+        let state = app.state::<Mutex<Session>>();
+        let session = state.lock().map_err(|e| e.to_string())?;
+        session.upload_failures.clone()
+    };
+    let server_reasons = explain_with_server(&app, &local_only_checksums).await;
+    let mut not_synced: Vec<NotSynced> = conflicts
+        .iter()
+        .map(|c| NotSynced {
+            file: c.file.clone(),
+            reason: "A different photo with the same name is already in the album. Pick which one to keep under Conflicts.".to_string(),
+        })
+        .collect();
+    for (path, _) in &local_only_checksums {
+        let reason = server_reasons
+            .get(path)
+            .or_else(|| failures.get(path))
+            .cloned()
+            .unwrap_or_else(|| "Not uploaded yet. It will go up on the next scan.".to_string());
+        not_synced.push(NotSynced {
+            file: relative_to(&local_folder, path),
+            reason,
+        });
     }
 
     let mut remote_only = Vec::new();
@@ -1349,6 +1488,7 @@ async fn sync_diff(app: AppHandle) -> Result<SyncDiff, String> {
         remote_only,
         synced,
         conflicts,
+        not_synced,
     })
 }
 
@@ -1512,23 +1652,32 @@ async fn run_scan_impl(app: &AppHandle) -> Result<ScanResult, String> {
         let images = images_pending_upload(app, &album_id, &snapshot.local_folder, snapshot.scan_depth).await?;
         let total = images.len();
         let mut uploaded = 0;
+        let mut failures = HashMap::new();
 
+        // Keep going past a file that fails, so one bad photo doesn't hold up
+        // the rest; each failure's reason is shown in the app.
         for (index, image) in images.iter().enumerate() {
-            if let Err(e) = upload_image(app, &album_id, image).await {
-                return Err(format!("{}: {}", image, e));
+            match upload_image(app, &album_id, image).await {
+                Ok(()) => uploaded += 1,
+                Err(e) => {
+                    tracing::warn!("upload failed for {}: {}", image, e);
+                    failures.insert(image.clone(), e);
+                }
             }
-            uploaded += 1;
             emit_progress(app, index + 1, total, image);
         }
 
-        Ok(ScanResult { uploaded, total })
+        let failed = failures.len();
+        let state = app.state::<Mutex<Session>>();
+        state.lock().map_err(|e| e.to_string())?.upload_failures = failures;
+        Ok(ScanResult { uploaded, total, failed })
     }
     .await;
 
     let now = chrono::Utc::now().to_rfc3339();
-    let (uploaded, total, error) = match &outcome {
-        Ok(result) => (result.uploaded, result.total, None),
-        Err(e) => (0, 0, Some(e.clone())),
+    let (uploaded, total, failed, error) = match &outcome {
+        Ok(result) => (result.uploaded, result.total, result.failed, None),
+        Err(e) => (0, 0, 0, Some(e.clone())),
     };
 
     {
@@ -1548,6 +1697,7 @@ async fn run_scan_impl(app: &AppHandle) -> Result<ScanResult, String> {
             last_run: Some(now),
             uploaded,
             total,
+            failed,
             error: error.clone(),
         },
     );

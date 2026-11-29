@@ -47,6 +47,7 @@ interface ScanStatus {
   last_run?: string | null;
   uploaded?: number;
   total?: number;
+  failed?: number;
   error?: string | null;
 }
 
@@ -69,6 +70,12 @@ interface SyncDiff {
   remote_only: string[];
   synced: string[];
   conflicts: Conflict[];
+  not_synced?: NotSynced[];
+}
+
+interface NotSynced {
+  file: string;
+  reason: string;
 }
 
 interface PullResult {
@@ -162,7 +169,9 @@ function App() {
         setMessage(
           e.payload.error
             ? `Scan failed: ${e.payload.error}`
-            : `Scan finished: ${e.payload.uploaded}/${e.payload.total} uploaded`,
+            : e.payload.failed
+              ? `Scan finished: ${e.payload.uploaded} of ${e.payload.total} uploaded. ${e.payload.failed} couldn't be uploaded; see "Not synced" on the Overview for why.`
+              : `Scan finished: ${e.payload.uploaded}/${e.payload.total} uploaded`,
         );
         setProgress(null);
         refreshActivity();
@@ -364,6 +373,17 @@ function App() {
 
   const conflictCount = diff?.conflicts.length ?? 0;
   const pendingUpload = diff?.local_only.length ?? 0;
+  // Unsynced files grouped by reason, most common first.
+  const notSyncedGroups = useMemo(() => {
+    const groups = new Map<string, string[]>();
+    for (const item of diff?.not_synced ?? []) {
+      const files = groups.get(item.reason) ?? [];
+      files.push(item.file);
+      groups.set(item.reason, files);
+    }
+    return [...groups.entries()].sort((a, b) => b[1].length - a[1].length);
+  }, [diff]);
+  const notSyncedCount = diff?.not_synced?.length ?? 0;
   const pendingDownload = diff?.remote_only.length ?? 0;
 
   const statusVariant = scanning ? "running" : scanError ? "error" : "idle";
@@ -542,6 +562,32 @@ function App() {
               </p>
               {scanError && <p className="banner banner-error">{scanError}</p>}
             </section>
+
+            {diff && notSyncedCount > 0 && (
+              <section className="card">
+                <div className="card-title-row">
+                  <AlertTriangleIcon size={16} />
+                  <h2>Not synced ({notSyncedCount})</h2>
+                </div>
+                <p className="card-desc">
+                  {diff.synced.length} of {diff.local_count} photos in your folder are in the album. Here's why
+                  the other {notSyncedCount} aren't:
+                </p>
+                {notSyncedGroups.map(([reason, files]) => (
+                  <details key={reason} className="reason-group" open={notSyncedGroups.length === 1}>
+                    <summary>
+                      <span className="reason-count">{files.length}</span>
+                      <span>{reason}</span>
+                    </summary>
+                    <ul className="file-list">
+                      {files.map((f) => (
+                        <li key={f}>{f}</li>
+                      ))}
+                    </ul>
+                  </details>
+                ))}
+              </section>
+            )}
 
             <section className="card">
               <div className="card-title-row">
